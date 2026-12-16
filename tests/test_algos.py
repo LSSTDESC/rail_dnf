@@ -182,6 +182,10 @@ def test_prepare_photometry_bad_values():
     mag, err, usable = dnf._prepare_photometry(nan_nondet, ["a"], ["ea"], np.nan, lims)
     assert mag[0, 0] == 27.0 and err[0, 0] == 1.0 and usable[0, 0]  # NaN = non-detection
 
+    nan_nondet = {"a": np.array([np.nan, 20.0]), "ea": np.array([0.1, 0.1])}
+    mag, err, usable = dnf._prepare_photometry(nan_nondet, ["a"], ["ea"], np.nan, lims)
+    assert mag[0, 0] == 27.0 and err[0, 0] == 1.0 and usable[0, 0]  # NaN = non-detection
+
 
 def test_dnf_bad_photometry_is_masked(tmp_path):
     """A corrupted band gives the same result as not using that band at all."""
