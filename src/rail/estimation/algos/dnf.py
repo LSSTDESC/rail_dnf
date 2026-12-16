@@ -448,6 +448,7 @@ def dnf_photometric_redshift(
                 photozerr_fit,
                 pdf,
                 zgrid,
+                nneighbors_sel=nneighbors,
             )
         )
 
@@ -681,8 +682,9 @@ def compute_photoz_mean_routliers(NEIGHBORS, Verr, pdf, Nvalid, zgrid):
     zpdf = zmatrix[:, :cutNneighbors]
     wpdf = wmatrix[:, :cutNneighbors]
 
-    # Update NEIGHBORS array to include only the top Nneighbors
-    NEIGHBORS = NEIGHBORS[:, :cutNneighbors]
+    # NEIGHBORS is not cut to cutNneighbors (the maximum over the batch): the fit
+    # uses the neighbours selected for each object (nneighbors), so the result
+    # of an object does not depend on the other objects processed with it
 
     if pdf:
         Vpdf = compute_pdfs(zpdf, wpdf, pdf, Nvalid, zgrid)
@@ -713,9 +715,13 @@ def compute_photoz_fit(
     photozerr_fit,
     pdf,
     zgrid,
+    nneighbors_sel=None,
 ):
     """
     Compute the photometric redshift fit by iteratively removing outliers.
+
+    nneighbors_sel: number of (distance-sorted) neighbours selected for each object in
+    the previous step; if None, all neighbours in NEIGHBORS are used.
     """
     # Initialize output parameters
     Nvalid = V.shape[0]
@@ -740,6 +746,9 @@ def compute_photoz_fit(
     # Loop over all validation samples
     for i in range(0, Nvalid):
         NEIGHBORSs = NEIGHBORS[i]  # Get neighbors for the current sample
+        # neighbours selected for this object, at least nfilters + 2
+        if nneighbors_sel is not None:
+            NEIGHBORSs = NEIGHBORSs[: max(int(nneighbors_sel[i]), nfilters + 2)]
         nneighbors[i] = len(NEIGHBORSs)
         # if nneighbors[i] < nfilters:
         #       continue
@@ -777,7 +786,7 @@ def compute_photoz_fit(
 
     # Calculate error metrics
     photozerr_param = np.sqrt(np.sum((C[:, :-1] * Verr) ** 2, axis=1))
-    photozerr_fit = np.sqrt(rss / (nneighbors - nfilters))
+    photozerr_fit = np.sqrt(rss / np.maximum(nneighbors - nfilters, 1))
     ## photozerr_neig = np.std(NEIGHBORS["z"], axis=1)
     # Note: Neighbor scatter is only required when photozerr is poorly calibrated.
     photozerr = np.sqrt(photozerr_param**2 + photozerr_fit**2)  ## + photozerr_neig**2)
@@ -847,7 +856,9 @@ def compute_pdfs_fit(photoz, photozerr, zgrid):
 
     """
     z = np.asarray(photoz)[:, None]
-    zerr = np.asarray(photozerr)[:, None]
+    zerr = np.asarray(photozerr, dtype=float)[:, None]
+    dz = zgrid[1] - zgrid[0]
+    zerr = np.where(np.isfinite(zerr) & (zerr > 0), zerr, dz)
 
     # Direct formula of the Gaussian
     norm_factor = 1 / (np.sqrt(2 * np.pi) * zerr)
@@ -855,6 +866,14 @@ def compute_pdfs_fit(photoz, photozerr, zgrid):
     pdfs = norm_factor * np.exp(exponent)
 
     # Normalization using numerical integration
-    pdfs /= np.trapezoid(pdfs, zgrid, axis=1)[:, None]
+    norm = np.trapezoid(pdfs, zgrid, axis=1)
+    # Too narrow for the grid, or far outside it: limit of the truncated Gaussian,
+    # i.e. all the probability at the nearest grid point
+    narrow = ~(norm > 0)
+    if np.any(narrow):
+        znear = np.clip(z[narrow], zgrid[0], zgrid[-1])
+        pdfs[narrow] = np.exp(-0.5 * ((zgrid - znear) / dz) ** 2)
+        norm[narrow] = np.trapezoid(pdfs[narrow], zgrid, axis=1)
+    pdfs /= norm[:, None]
 
     return pdfs
