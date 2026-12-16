@@ -145,3 +145,101 @@ def test_dnf_badint():
         results, rerun_results, _ = one_algo(
             "DNF_DNF", train_algo, pz_algo, train_config_dict, estim_config_dict
         )
+
+
+def test_prepare_photometry_bad_values():
+    import numpy as np
+
+    bands, errs = ["a", "b", "c"], ["ea", "eb", "ec"]
+    lims = {"a": 27.0, "b": 28.0, "c": 29.0}
+    data = {
+        "a": np.array([20.0, 99.0, np.nan, 20.0, -99.0]),
+        "b": np.array([21.0, 21.0, 21.0, np.inf, 999.0]),
+        "c": np.array([22.0, 22.0, 22.0, 22.0, -5.0]),
+        "ea": np.array([0.1, 0.1, 0.1, np.nan, 0.1]),
+        "eb": np.array([0.1, 0.1, 0.1, 0.1, 0.1]),
+        "ec": np.array([0.0, 0.1, -1.0, 0.1, 0.1]),
+    }
+    mag, err, usable = dnf._prepare_photometry(
+        data, bands, errs, 99.0, lims, -99.0, [0.2, 0.2, 0.2]
+    )
+    assert np.all(np.isfinite(mag)) and np.all(np.isfinite(err)) and np.all(err > 0)
+    assert list(usable.sum(axis=1)) == [3, 3, 2, 2, 0]  # 99 = non-detection, usable
+    assert mag[1, 0] == 27.0 and err[1, 0] == 1.0  # non-detection -> limit
+    assert mag[3, 0] == 20.0 and err[3, 0] == 0.2  # bad error keeps the magnitude
+    assert err[0, 2] == 0.2 and err[2, 2] == 0.2  # zero / negative errors replaced
+    assert np.isnan(data["a"][2])  # input data is not modified
+
+    faint = {"a": np.array([30.0]), "ea": np.array([0.5])}
+    mag, _, usable = dnf._prepare_photometry(faint, ["a"], ["ea"], 99.0, lims)
+    assert mag[0, 0] == 27.0 and usable[0, 0]  # clipped to the limit, still usable
+    mag, _, _ = dnf._prepare_photometry(
+        faint, ["a"], ["ea"], 99.0, lims, clip_mag_limits=False
+    )
+    assert mag[0, 0] == 30.0
+
+    nan_nondet = {"a": np.array([np.nan, 20.0]), "ea": np.array([0.1, 0.1])}
+    mag, err, usable = dnf._prepare_photometry(nan_nondet, ["a"], ["ea"], np.nan, lims)
+    assert mag[0, 0] == 27.0 and err[0, 0] == 1.0 and usable[0, 0]  # NaN = non-detection
+
+    nan_nondet = {"a": np.array([np.nan, 20.0]), "ea": np.array([0.1, 0.1])}
+    mag, err, usable = dnf._prepare_photometry(nan_nondet, ["a"], ["ea"], np.nan, lims)
+    assert mag[0, 0] == 27.0 and err[0, 0] == 1.0 and usable[0, 0]  # NaN = non-detection
+
+
+def test_dnf_bad_photometry_is_masked(tmp_path):
+    """A corrupted band gives the same result as not using that band at all."""
+    import numpy as np
+    import tables_io
+    from rail.core.data import DataStore
+    from rail.utils.path_utils import find_rail_file
+
+    DataStore.allow_overwrite = True
+    path = "examples_data/testdata/test_dc2_{}_9816.hdf5"
+    train = tables_io.read(find_rail_file(path.format("training")))["photometry"]
+    valid = tables_io.read(find_rail_file(path.format("validation")))["photometry"]
+    valid = {k: np.array(v[:200]) for k, v in valid.items()}
+    all_bands = [
+        "mag_u_lsst",
+        "mag_g_lsst",
+        "mag_r_lsst",
+        "mag_i_lsst",
+        "mag_z_lsst",
+        "mag_y_lsst",
+    ]
+
+    def run(data, bands, name):
+        errs = [b.replace("mag_", "mag_err_") for b in bands]
+        kw = dict(bands=bands, err_bands=errs, replace_error_vals=[0.1] * len(bands))
+        inf = dnf.DNFInformer.make_stage(
+            name=f"inf_{name}",
+            model=str(tmp_path / f"model_{name}.pkl"),
+            hdf5_groupname="",
+            **kw,
+        )
+        inf.inform(train)
+        est = dnf.DNFEstimator.make_stage(
+            name=f"est_{name}",
+            model=inf.get_handle("model"),
+            hdf5_groupname="",
+            output=str(tmp_path / f"output_{name}.hdf5"),
+            **kw,
+        )
+        return est.estimate(data).data
+
+    bad = {k: v.copy() for k, v in valid.items()}
+    bad["mag_r_lsst"][:100] = np.nan  # corrupted band
+    bad["mag_r_lsst"][100:150] = np.inf
+    for band in all_bands:  # nothing usable
+        bad[band][150:] = np.nan
+    out = run(bad, all_bands, "bad")
+    ref = run(valid, [b for b in all_bands if b != "mag_r_lsst"], "nor")
+
+    z, zref = np.ravel(out.ancil["DNF_Z"]), np.ravel(ref.ancil["DNF_Z"])
+    assert np.allclose(z[:150], zref[:150])
+    zmode, nbands = np.ravel(out.ancil["zmode"]), np.ravel(out.ancil["nbands"])
+    assert np.all(nbands[150:] == 0)
+    assert np.allclose(zmode[:150], np.clip(z[:150], 0.0, 3.0))  # zmode is DNF_Z
+    prior = out.objdata["yvals"][150:]  # no information: training n(z) as PDF
+    assert np.allclose(prior, prior[0]) and np.all(zmode[150:] == z[150:])
+    assert np.all(np.isfinite(out.objdata["yvals"]))
