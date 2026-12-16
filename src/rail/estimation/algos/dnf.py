@@ -16,35 +16,74 @@ import qp
 from ceci.config import StageParameter as Param
 from rail.core.common_params import SHARED_PARAMS
 from rail.estimation.estimator import CatEstimator, CatInformer
+from scipy.ndimage import gaussian_filter1d
 from sklearn import neighbors
 
 
-def _computemagdata(data, column_names, err_names):
+def _prepare_photometry(
+    data,
+    bands,
+    err_bands,
+    nondetect_val,
+    mag_limits,
+    nonobserved_val=-99.0,
+    replace_error_vals=None,
+    mag_range=(5.0, 40.0),
+    clip_mag_limits=True,
+    nondetect_err=1.0,
+):
     """
-    Constructs a dataset containing N-1 magnitudes (or fluxes) and their corresponding
-    errors combined in quadrature.
+    Build the (N_samples, N_bands) magnitude and error arrays and flag which
+    entries are usable. Used by both the informer and the estimator.
+
+    - Non-detections (``nondetect_val``) are replaced by the band limiting
+      magnitude with error ``nondetect_err`` and are considered usable.
+    - Values that are NaN, +-inf, ``nonobserved_val`` or outside ``mag_range``
+      carry no information: they are flagged as not usable (and filled with
+      the limiting magnitude only to keep the arrays finite).
+    - If ``clip_mag_limits``, measured magnitudes fainter than the band limit
+      are set to the limit, as non-detections are.
+    - Errors that are NaN, inf or <= 0 are replaced by ``replace_error_vals``.
+
+    The input data is not modified.
 
     Returns:
-    - magdata: numpy array (N_samples, N_features) containing magnitude data.
-    - errdata: numpy array (N_samples, N_features) containing error data.
+    - magdata: numpy array (N_samples, N_bands), finite.
+    - errdata: numpy array (N_samples, N_bands), finite and > 0.
+    - usable: boolean array (N_samples, N_bands).
     """
-    numcols = len(column_names)
-    numerrcols = len(err_names)
-    if numcols != numerrcols:  # pragma: no cover
+    if len(bands) != len(err_bands):  # pragma: no cover
         raise ValueError("number of magnitude and error columns must be the same!")
+    if replace_error_vals is None:  # pragma: no cover
+        replace_error_vals = [0.1] * len(bands)
 
-    magdata = np.array(data[column_names[0]])
-    errdata = np.array(data[err_names[0]])
+    def _is(values, sentinel):
+        if np.isnan(sentinel):
+            return np.isnan(values)
+        return np.isclose(values, sentinel, atol=0.01)
 
-    # Iterate through the remaining columns
-    for i in range(1, numcols):
-        tmpmag = np.array(data[column_names[i]])
-        tmperr = np.array(data[err_names[i]])
+    magdata, errdata, usable = [], [], []
+    for band, eband, erepl in zip(bands, err_bands, replace_error_vals):
+        # copies (input untouched), keeping the input float precision
+        mag = np.array(data[band], dtype=np.result_type(data[band], np.float32))
+        err = np.array(data[eband], dtype=np.result_type(data[eband], np.float32))
+        nondet = _is(mag, nondetect_val)
+        bad = ~nondet & (
+            ~np.isfinite(mag)
+            | _is(mag, nonobserved_val)
+            | (mag < mag_range[0])
+            | (mag > mag_range[1])
+        )
+        err[~np.isfinite(err) | (err <= 0.0)] = erepl
+        if clip_mag_limits:
+            mag = np.minimum(mag, mag_limits[band])
+        mag[nondet | bad] = mag_limits[band]
+        err[nondet | bad] = nondetect_err
+        magdata.append(mag)
+        errdata.append(err)
+        usable.append(~bad)
 
-        magdata = np.vstack((magdata, tmpmag))
-        errdata = np.vstack((errdata, tmperr))
-
-    return magdata.T, errdata.T
+    return np.array(magdata).T, np.array(errdata).T, np.array(usable).T
 
 
 class DNFInformer(CatInformer):
@@ -67,7 +106,17 @@ class DNFInformer(CatInformer):
         redshift_col=SHARED_PARAMS,
         mag_limits=SHARED_PARAMS,
         nondetect_val=SHARED_PARAMS,
+        nonobserved_val=SHARED_PARAMS,
+        replace_error_vals=SHARED_PARAMS,
         hdf5_groupname=SHARED_PARAMS,
+        mag_range=Param(
+            list,
+            [5.0, 40.0],
+            msg="magnitudes outside this range are treated as missing",
+        ),
+        clip_mag_limits=Param(
+            bool, True, msg="set magnitudes fainter than mag_limits to mag_limits"
+        ),
     )
 
     def __init__(self, args, **kwargs):
@@ -80,22 +129,27 @@ class DNFInformer(CatInformer):
             training_data = self.get_data("input")[self.config.hdf5_groupname]
         else:
             training_data = self.get_data("input")  # pragma: no cover
-        specz = np.array(training_data[self.config["redshift_col"]])
+        specz = np.array(training_data[self.config["redshift_col"]], dtype=float)
 
-        # replace nondetects
-        for col, err in zip(self.config.bands, self.config.err_bands):
-            if np.isnan(self.config.nondetect_val):  # pragma: no cover
-                mask = np.isnan(training_data[col])
-            else:
-                mask = np.isclose(training_data[col], self.config.nondetect_val)
+        mag_data, mag_err, usable = _prepare_photometry(
+            training_data,
+            self.config.bands,
+            self.config.err_bands,
+            self.config.nondetect_val,
+            self.config.mag_limits,
+            self.config.nonobserved_val,
+            self.config.replace_error_vals,
+            self.config.mag_range,
+            self.config.clip_mag_limits,
+        )
 
-            training_data[col][mask] = self.config.mag_limits[col]
-            training_data[err][
-                mask
-            ] = 1.0  # could also put 0.757 for 1 sigma, but slightly inflated seems good
-
-        mag_data, mag_err = _computemagdata(
-            training_data, self.config.bands, self.config.err_bands
+        # Discard training galaxies without a valid spec-z or usable bands
+        keep = np.isfinite(specz) & (specz >= 0.0) & usable.any(axis=1)
+        mag_data, mag_err, usable, specz = (
+            mag_data[keep],
+            mag_err[keep],
+            usable[keep],
+            specz[keep],
         )
 
         # Training euclidean metric
@@ -111,6 +165,9 @@ class DNFInformer(CatInformer):
             truez=specz,
             clf=clf,
             train_norm=Tnorm,
+            train_usable=usable,
+            mag_range=self.config.mag_range,
+            clip_mag_limits=self.config.clip_mag_limits,
         )
         self.add_data("model", self.model)
 
@@ -140,8 +197,15 @@ class DNFEstimator(CatEstimator):
         bands=SHARED_PARAMS,
         err_bands=SHARED_PARAMS,
         nondetect_val=SHARED_PARAMS,
+        nonobserved_val=SHARED_PARAMS,
+        replace_error_vals=SHARED_PARAMS,
         mag_limits=SHARED_PARAMS,
         redshift_col=SHARED_PARAMS,
+        min_valid_bands=Param(
+            int,
+            2,
+            msg="objects with fewer usable bands get the training n(z) as PDF",
+        ),
         selection_mode=Param(
             int,
             1,
@@ -186,57 +250,111 @@ class DNFEstimator(CatEstimator):
         self.truez = self.model["truez"]
         self.clf = self.model["clf"]
         self.Tnorm = self.model["train_norm"]
+        self.train_usable = self.model.get(
+            "train_usable", np.ones(self.train_mag.shape, dtype=bool)
+        )
+        self._train_subsets = {}
+        # photometry is prepared exactly as in the training (older models: no clipping)
+        self.mag_range = self.model.get("mag_range", [5.0, 40.0])
+        self.clip_mag_limits = self.model.get("clip_mag_limits", False)
+
+    def _training_subset(self, cols):
+        """
+        Training sample restricted to the bands in ``cols`` (only galaxies
+        usable in all of them). Equivalent to setting the unused bands to
+        zero in both the training and the validation magnitudes.
+        """
+        key = tuple(cols)
+        if key not in self._train_subsets:
+            rows = np.flatnonzero(self.train_usable[:, cols].all(axis=1))
+            if len(cols) == self.train_mag.shape[1] and len(rows) == len(self.truez):
+                clf, Tnorm = self.clf, self.Tnorm  # full model, as trained
+            else:
+                T = self.train_mag[np.ix_(rows, cols)]
+                clf = neighbors.KNeighborsRegressor().fit(T, self.truez[rows])
+                Tnorm = np.linalg.norm(T, axis=1)
+            self._train_subsets[key] = (rows, clf, Tnorm)
+        return self._train_subsets[key]
 
     def _process_chunk(self, start, end, data, first):
 
         self.log.info(f"Process {self.rank} estimating PZ PDF for rows {start:,} - {end:,}")
-        # replace nondetects
-        for col, err in zip(self.config.bands, self.config.err_bands):
-            if np.isnan(self.config.nondetect_val):  # pragma: no cover
-                mask = np.isnan(data[col])
-            else:
-                mask = np.isclose(data[col], self.config.nondetect_val)
-
-            data[col][mask] = self.config.mag_limits[col]
-            data[err][
-                mask
-            ] = 1.0  # could also put 0.757 for 1 sigma, but slightly inflated seems good
-
-        test_mag, test_mag_err = _computemagdata(
-            data, self.config.bands, self.config.err_bands
+        test_mag, test_mag_err, usable = _prepare_photometry(
+            data,
+            self.config.bands,
+            self.config.err_bands,
+            self.config.nondetect_val,
+            self.config.mag_limits,
+            self.config.nonobserved_val,
+            self.config.replace_error_vals,
+            self.mag_range,
+            self.clip_mag_limits,
         )
         num_gals = test_mag.shape[0]
-        ncols = test_mag.shape[1]
+        Nneighbors = 80
 
         self.zgrid = np.linspace(self.config.zmin, self.config.zmax, self.config.nzbins)
 
-        (
-            photoz,
-            photozerr,
-            photozerr_param,
-            photozerr_fit,
-            z1,
-            nneighbors,
-            de1,
-            d1,
-            id1,
-            C,
-            pdfs,
-        ) = dnf_photometric_redshift(
-            self.train_mag,
-            self.train_err,
+        # Objects without enough usable bands carry no information: their PDF is
+        # the training n(z) (the prior), z is its mode and DNF_ZN a random
+        # training redshift (so that n(z) computed from DNF_ZN stays unbiased)
+        dz = self.zgrid[1] - self.zgrid[0]
+        prior, _ = np.histogram(
             self.truez,
-            self.clf,
-            self.Tnorm,
-            test_mag,
-            test_mag_err,
-            self.zgrid,
-            metric=self.metric,
-            fit=True,
-            pdf=True,
-            Nneighbors=80,
-            presel=4000,
+            len(self.zgrid),
+            (self.zgrid[0] - dz / 2, self.zgrid[-1] + dz / 2),
         )
+        prior = gaussian_filter1d(prior.astype(float), 0.05 / dz, mode="constant")
+        prior /= np.trapezoid(prior, self.zgrid)
+        rng = np.random.default_rng(start)
+        id1 = rng.integers(0, len(self.truez), num_gals)
+        z1 = self.truez[id1]
+        photoz = np.full(num_gals, self.zgrid[np.argmax(prior)])
+        photozerr = np.full(num_gals, np.std(self.truez))
+        photozerr_param = photozerr.copy()
+        photozerr_fit = photozerr.copy()
+        nneighbors = np.zeros(num_gals)
+        de1 = np.full(num_gals, np.nan)
+        d1 = np.full(num_gals, np.nan)
+        pdfs = np.tile(prior, (num_gals, 1))
+
+        # Run DNF once per pattern of usable bands, using only those bands
+        good = usable.sum(axis=1) >= self.config.min_valid_bands
+        for pattern in np.unique(usable[good], axis=0):
+            sel = np.flatnonzero(good & (usable == pattern).all(axis=1))
+            cols = np.flatnonzero(pattern)
+            rows, clf, Tnorm = self._training_subset(cols)
+            if len(rows) <= Nneighbors:  # pragma: no cover
+                continue  # not enough training galaxies with these bands
+            out = dnf_photometric_redshift(
+                self.train_mag[np.ix_(rows, cols)],
+                self.train_err[np.ix_(rows, cols)],
+                self.truez[rows],
+                clf,
+                Tnorm,
+                test_mag[np.ix_(sel, cols)],
+                test_mag_err[np.ix_(sel, cols)],
+                self.zgrid,
+                metric=self.metric if len(cols) > 1 else "ENF",  # no angle in 1D
+                fit=True,
+                pdf=True,
+                Nneighbors=Nneighbors,
+                presel=4000,
+            )
+            (
+                photoz[sel],
+                photozerr[sel],
+                photozerr_param[sel],
+                photozerr_fit[sel],
+                z1[sel],
+                nneighbors[sel],
+                de1[sel],
+                d1[sel],
+                id1[sel],
+                _,
+                pdfs[sel],
+            ) = out
+            id1[sel] = rows[id1[sel]]  # index in the full training sample
 
         ancil_dictionary = dict()
         qp_dnf = qp.Ensemble(qp.interp, data=dict(xvals=self.zgrid, yvals=pdfs))
@@ -251,6 +369,8 @@ class DNFEstimator(CatEstimator):
             de1=de1,
             d1=d1,
             id1=id1,
+            zmode=np.clip(photoz, self.config.zmin, self.config.zmax),
+            nbands=usable.sum(axis=1),
         )  # , C=C, Vpdf=Vpdf
         qp_dnf.set_ancil(ancil_dictionary)
 
@@ -373,10 +493,9 @@ def manage_nan(V, Verr):
     """
     Change NaNs by 0 in V and Verr to use only proper measurements
     """
-    V[np.isnan(V)] = 0.0
-    V[np.isnan(Verr)] = 0.0
-    Verr[np.isnan(V)] = 0.0
-    Verr[np.isnan(Verr)] = 0.0
+    bad = np.isnan(V) | np.isnan(Verr)
+    V[bad] = 0.0
+    Verr[bad] = 0.0
     return V, Verr
 
 

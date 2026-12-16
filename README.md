@@ -51,6 +51,10 @@ DNF calculates its own point estimate, `DNF_Z`, which is stored in the qp Ensemb
 
 - `DNF_ZN` represents the photometric redshift using only the closest neighbor. It is mainly used for computing the redshift distributions.
 
+The `zmode` ancil column, read by default by the RAIL evaluators, is `DNF_Z` limited to `[zmin, zmax]`. Since the DNF PDF is a Gaussian centred on `DNF_Z`, this is the exact mode of the PDF, without the rounding to the z grid that computing it from the PDF would introduce.
+
+Bad photometry: NaN, inf, `nonobserved_val` and values outside `mag_range` are treated as missing, and each object is estimated using only its usable bands, in both the training and the estimation samples. Non-detections (`nondetect_val`) are set to `mag_limits`. With `clip_mag_limits`, measured magnitudes fainter than `mag_limits` are also set to `mag_limits`. Objects with fewer than `min_valid_bands` usable bands carry no information. They get the training n(z) as PDF, its mode as `DNF_Z` and `zmode`, and a random training redshift as `DNF_ZN`. The number of usable bands is stored in `nbands`, so such objects can be selected or removed in the analysis.
+
 ## RAIL: Redshift Assessment Infrastructure Layers
 
 This package is part of the larger ecosystem of Photometric Redshifts
