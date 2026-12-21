@@ -243,3 +243,66 @@ def test_dnf_bad_photometry_is_masked(tmp_path):
     prior = out.objdata["yvals"][150:]  # no information: training n(z) as PDF
     assert np.allclose(prior, prior[0]) and np.all(zmode[150:] == z[150:])
     assert np.all(np.isfinite(out.objdata["yvals"]))
+
+
+def test_dnf_summarizer():
+    """DNFSummarizer histograms DNF_ZN of each tomographic bin"""
+    import os
+
+    import numpy as np
+    from rail.core.data import QPHandle, TableHandle
+    from rail.estimation.algos.uniform_binning import UniformBinningClassifier
+    from rail.utils.path_utils import find_rail_file
+
+    train_data = find_rail_file("examples_data/testdata/test_dc2_training_9816.hdf5")
+    test_data = find_rail_file("examples_data/testdata/test_dc2_validation_9816.hdf5")
+    common = {"zmin": 0.0, "zmax": 3.0, "nzbins": 301, "hdf5_groupname": "photometry"}
+
+    informer = dnf.DNFInformer.make_stage(name="dnf_sum_inform", model="dnf_sum_model.pkl", **common)
+    informer.inform(TableHandle("train", path=train_data))
+    estimator = dnf.DNFEstimator.make_stage(
+        name="dnf_sum_estimate", model=informer.get_handle("model"), **common
+    )
+    pz = estimator.estimate(TableHandle("test", path=test_data))
+
+    edges = [0.0, 0.5, 1.0, 3.0]
+    classifier = UniformBinningClassifier.make_stage(
+        name="dnf_sum_classify", zbin_edges=edges, n_tom_bins=len(edges) - 1
+    )
+    classifier.classify(pz)
+    # read the full assignment back from file: the in-memory data of a
+    # chunked stage only holds the last chunk
+    bins = TableHandle(
+        "dnf_sum_bins",
+        path=classifier.get_output(classifier.get_aliased_tag("output"), final_name=True),
+    )
+
+    summarizer = dnf.DNFSummarizer.make_stage(
+        name="dnf_sum_summarize",
+        zmin=0.0,
+        zmax=3.0,
+        nzbins=60,
+        selected_bin=0,
+        n_tomo_bins=len(edges) - 1,
+        n_samples=20,
+    )
+    assert summarizer.config.point_estimate_key == "DNF_ZN"
+    samples = summarizer.summarize(pz, bins).data
+    single = summarizer.get_handle("single_NZ").data
+    assert single.npdf == len(edges) - 1
+    assert samples.npdf == (len(edges) - 1) * 20
+
+    # n(z) of each bin is the histogram of DNF_ZN of the objects in that bin
+    zgrid = np.linspace(0.0, 3.0, 61)
+    zn = np.squeeze(pz.data.ancil["DNF_ZN"])
+    bin_index = np.asarray(bins.read()["tomo_bin_index"])
+    for i in range(len(edges) - 1):
+        counts = np.histogram(zn[bin_index == i], bins=zgrid)[0]
+        expected = counts / (counts.sum() * np.diff(zgrid))
+        np.testing.assert_allclose(single.objdata["pdfs"][i], expected, rtol=1e-6)
+
+    for stage in (informer, estimator, classifier, summarizer):
+        for tag, _ in stage.outputs:
+            path = stage.get_output(stage.get_aliased_tag(tag), final_name=True)
+            if os.path.exists(path):
+                os.remove(path)

@@ -15,6 +15,7 @@ import qp
 # from scipy.stats import chi2
 from ceci.config import StageParameter as Param
 from rail.core.common_params import SHARED_PARAMS
+from rail.estimation.algos.point_est_hist import PointEstHistMaskedSummarizer
 from rail.estimation.estimator import CatEstimator, CatInformer
 from scipy.ndimage import gaussian_filter1d
 from sklearn import neighbors
@@ -877,3 +878,30 @@ def compute_pdfs_fit(photoz, photozerr, zgrid):
     pdfs /= norm[:, None]
 
     return pdfs
+
+
+class DNFSummarizer(PointEstHistMaskedSummarizer):
+    """Estimate the redshift distribution n(z) of a sample with DNF.
+
+    The n(z) is the histogram of ``DNF_ZN``, the redshift of the nearest
+    training neighbour of each galaxy as computed by ``DNFEstimator``.
+    Each value is a draw from the training redshifts that resemble the galaxy,
+    so the stacked histogram follows the redshift distribution of the sample
+    better than a histogram of ``DNF_Z``, which is a fitted mean and narrows
+    the distribution.
+
+    The input is the output of ``DNFEstimator``. Tomographic bins are given
+    with ``tomography_bins`` and ``selected_bin``, as in
+    ``PointEstHistMaskedSummarizer``; bins can be assigned with any RAIL
+    classifier, which use ``zmode`` (``DNF_Z``) by default.
+    """
+
+    name = "DNFSummarizer"
+    entrypoint_function = "summarize"  # the user-facing science function for this class
+    interactive_function = "dnf_summarizer"
+    config_options = PointEstHistMaskedSummarizer.config_options.copy()
+    config_options.update(
+        point_estimate_key=Param(
+            str, "DNF_ZN", msg="Which point estimate to use (DNF_ZN for DNF n(z))"
+        ),
+    )
